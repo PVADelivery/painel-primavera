@@ -289,12 +289,12 @@ function DashboardPage() {
           <h3 className="mb-4 text-sm font-semibold">Frota</h3>
           {loadingDrv ? <Skeleton className="h-48" /> : drivers.length === 0 ? (
             <div className="flex flex-col items-center py-12 text-center">
-              <BikeIcon className="h-10 w-10 text-muted-foreground/50" />
+              <Bike className="h-10 w-10 text-muted-foreground/50" />
               <p className="mt-3 text-sm text-muted-foreground">Nenhum entregador cadastrado</p>
             </div>
           ) : (
             <div className="space-y-2 max-h-72 overflow-auto">
-              {drivers.map((d) => (
+              {drivers.map((d: any) => (
                 <div key={d.id} className="flex items-center gap-3 rounded-lg p-2 hover:bg-muted/50 transition-colors">
                   <div className="flex h-9 w-9 items-center justify-center rounded-full bg-muted text-sm font-semibold">
                     {(d.full_name || "?").charAt(0).toUpperCase()}
