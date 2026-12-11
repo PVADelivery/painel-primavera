@@ -126,28 +126,29 @@ function ReportsPage() {
   const [cfPeriodFilter, setCfPeriodFilter] = useState("all");
 
   // Modal de Pagamento de Repasse ao Entregador
-  const [payDriverDialogData, setPayDriverDialogData] = useState<{ name: string; id: string; due: number; deliveries: number; totalEarned?: number; paidAmount?: number } | null>(null);
+  const [payDriverDialogData, setPayDriverDialogData] = useState<{ name: string; id: string; user_id?: string | null; due: number; deliveries: number; totalEarned?: number; paidAmount?: number; isFullyPaid?: boolean; payouts?: any[] } | null>(null);
   const [payAmount, setPayAmount] = useState("");
-  const [payDate, setPayDate] = useState(new Date().toISOString().split("T")[0]);
+  const [payDate, setPayDate] = useState(() => toLocalDateStr(new Date()));
   const [payMethod, setPayMethod] = useState("Pix");
   const [payNotes, setPayNotes] = useState("");
   const [submittingPay, setSubmittingPay] = useState(false);
   const [driverSearchTerm, setDriverSearchTerm] = useState("");
+  const [payoutStatusFilter, setPayoutStatusFilter] = useState<"pending" | "paid" | "all">("pending");
   const [payoutCalcMode, setPayoutCalcMode] = useState<"all" | "period">("period");
   const [historyModalDriver, setHistoryModalDriver] = useState<{ name: string; id: string; payouts: any[] } | null>(null);
   const isSubmittingPayRef = useRef(false);
 
-  const openPayDriverModal = (drv: { name: string; id: string; due: number; deliveries: number; totalEarned?: number; paidAmount?: number; isFullyPaid?: boolean }) => {
+  const openPayDriverModal = (drv: { name: string; id: string; user_id?: string | null; due: number; deliveries: number; totalEarned?: number; paidAmount?: number; isFullyPaid?: boolean; payouts?: any[] }) => {
     if (drv.isFullyPaid || drv.due <= 0.05) {
       toast({
-        title: "Entregador Já Quitado",
-        description: `O repasse de ${drv.name} já foi registrado e liquidado (${drv.deliveries} entregas). Não há saldo pendente para pagamento.`,
+        title: "Motoboy Já Pago!",
+        description: `O pagamento de ${drv.name} já foi registrado e quitado neste período (${drv.deliveries} entregas). Não há valor pendente.`,
       });
       return;
     }
     setPayDriverDialogData(drv);
     setPayAmount(drv.due > 0 ? drv.due.toFixed(2) : "0.00");
-    setPayDate(new Date().toISOString().split("T")[0]);
+    setPayDate(toLocalDateStr(new Date()));
     setPayMethod("Pix");
     setPayNotes("");
   };
@@ -156,14 +157,14 @@ function ReportsPage() {
     e.preventDefault();
     if (isSubmittingPayRef.current) return;
     if (!payDriverDialogData || !payAmount || Number(payAmount) <= 0) {
-      toast({ title: "Informe um valor de repasse válido", variant: "destructive" });
+      toast({ title: "Informe um valor de pagamento válido", variant: "destructive" });
       return;
     }
 
     if (payDriverDialogData.isFullyPaid || payDriverDialogData.due <= 0.05) {
       toast({
-        title: "Repasse Já Efetuado",
-        description: `O entregador ${payDriverDialogData.name} já está quitado neste período. Não é permitido gerar repasses duplicados.`,
+        title: "Pagamento Já Efetuado",
+        description: `O motoboy ${payDriverDialogData.name} já está quitado neste período. Não é permitido registrar pagamento duplicado.`,
         variant: "destructive"
       });
       setPayDriverDialogData(null);
@@ -173,20 +174,108 @@ function ReportsPage() {
     const amountVal = Number(payAmount);
     if (amountVal > (payDriverDialogData.due + 0.10)) {
       toast({
-        title: "Valor Excede o Saldo Devido",
-        description: `O valor máximo a repassar para ${payDriverDialogData.name} é de ${payDriverDialogData.due.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}.`,
+        title: "Valor Maior que o Saldo a Pagar",
+        description: `O valor máximo pendente para ${payDriverDialogData.name} é de ${payDriverDialogData.due.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}.`,
         variant: "destructive"
       });
       return;
     }
 
-    const dateStr = payDate || new Date().toISOString().split("T")[0];
+    const dateStr = payDate || toLocalDateStr(new Date());
     const periodLabel = dateFrom && dateTo ? ` (Ref. ${dateFrom} a ${dateTo})` : "";
     const descriptionStr = `Repasse Entregador: ${payDriverDialogData.name} [ID: ${payDriverDialogData.id || "base"}] (${payDriverDialogData.deliveries} entregas)${periodLabel}${payNotes ? ` - ${payNotes}` : ''}`;
 
     isSubmittingPayRef.current = true;
     setSubmittingPay(true);
     try {
+      // TRAVA AO VIVO NO BANCO: verifica diretamente no Supabase antes de inserir para impedir pagamento duplicado
+      const { data: recentPayouts } = await supabase
+        .from('platform_cash_flow')
+        .select('id, description, category, amount, type, date, origin, created_at')
+        .eq('type', 'expense')
+        .order('created_at', { ascending: false })
+        .limit(500);
+
+      if (Array.isArray(recentPayouts)) {
+        const targetNormName = cleanStr(payDriverDialogData.name);
+        const targetIds = [payDriverDialogData.id, payDriverDialogData.user_id].filter(Boolean).map(String);
+        const nowMs = Date.now();
+
+        const matchingDriverPayouts = recentPayouts.filter((cf: any) => {
+          const catLower = (cf.category || "").toLowerCase();
+          const descLower = (cf.description || "").toLowerCase();
+          const isRepasse = catLower.includes("repasse") || catLower.includes("motoboy") || catLower.includes("entregador") || descLower.includes("repasse") || descLower.includes("motoboy");
+          if (!isRepasse) return false;
+
+          const idMatch = cf.description?.match(/\[ID:\s*([^\]]+)\]/i);
+          const taggedId = idMatch?.[1]?.trim();
+          if (taggedId && taggedId !== "base" && targetIds.includes(taggedId)) return true;
+
+          const descNorm = cleanStr(cf.description);
+          return targetNormName.length >= 3 && descNorm.includes(targetNormName);
+        });
+
+        // 1. Bloqueio de clique duplo / reenvio recente (mesmo motoboy e mesmo valor nos últimos 10 minutos)
+        const recentDuplicate = matchingDriverPayouts.find((cf: any) => {
+          const createdMs = cf.created_at ? new Date(cf.created_at).getTime() : 0;
+          const isWithin10Min = createdMs > 0 && (nowMs - createdMs) < 10 * 60 * 1000;
+          const sameAmount = Math.abs(Number(cf.amount || 0) - amountVal) <= 0.05;
+          return isWithin10Min && sameAmount;
+        });
+
+        if (recentDuplicate) {
+          await fetchCashFlow();
+          toast({
+            title: "Pagamento Duplicado Bloqueado!",
+            description: `Já existe um pagamento de ${Number(recentDuplicate.amount).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })} para ${payDriverDialogData.name} registrado há poucos minutos.`,
+            variant: "destructive",
+          });
+          setPayDriverDialogData(null);
+          return;
+        }
+
+        // 2. Recalcula total já pago no banco para o período selecionado e bloqueia se já estiver quitado ou exceder o saldo real
+        const paidInDbForPeriod = matchingDriverPayouts.reduce((sum: number, cf: any) => {
+          if (payoutCalcMode === "all") {
+            return sum + Number(cf.amount || 0);
+          }
+          let inPeriod = true;
+          if (cf.date) {
+            if (dateFrom && cf.date < dateFrom) inPeriod = false;
+            if (dateTo && cf.date > dateTo) inPeriod = false;
+          }
+          if (!inPeriod && dateFrom && dateTo && cf.description?.includes(dateFrom) && cf.description?.includes(dateTo)) {
+            inPeriod = true;
+          }
+          return inPeriod ? sum + Number(cf.amount || 0) : sum;
+        }, 0);
+
+        const totalEarnedRef = Number(payDriverDialogData.totalEarned ?? (payDriverDialogData.due + (payDriverDialogData.paidAmount ?? 0)));
+        const liveRemainingDue = Math.max(0, totalEarnedRef - paidInDbForPeriod);
+
+        if (liveRemainingDue <= 0.05) {
+          await fetchCashFlow();
+          toast({
+            title: "Motoboy Já Está Quitado!",
+            description: `${payDriverDialogData.name} já recebeu ${paidInDbForPeriod.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })} neste período. Pagamento duplicado bloqueado.`,
+            variant: "destructive",
+          });
+          setPayDriverDialogData(null);
+          return;
+        }
+
+        if (amountVal > liveRemainingDue + 0.10) {
+          await fetchCashFlow();
+          toast({
+            title: "Saldo Atualizado — Valor Excede o Pendente",
+            description: `Já constam ${paidInDbForPeriod.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })} pagos para ${payDriverDialogData.name}. O saldo real restante é ${liveRemainingDue.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}.`,
+            variant: "destructive",
+          });
+          setPayAmount(liveRemainingDue.toFixed(2));
+          return;
+        }
+      }
+
       let insertError: any = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -227,8 +316,8 @@ function ReportsPage() {
       setCashFlows((prev: any[]) => [newEntry, ...(Array.isArray(prev) ? prev : [])]);
 
       toast({
-        title: "Baixa de Repasse Registrada com Sucesso!",
-        description: `R$ ${amountVal.toFixed(2)} lançados como pagamento para ${payDriverDialogData.name} na data ${dateStr}. O entregador foi quitado.`,
+        title: "Pagamento Registrado com Sucesso!",
+        description: `${amountVal.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })} marcados como pagos para ${payDriverDialogData.name} (${payMethod}).`,
       });
 
       setPayDriverDialogData(null);
@@ -240,7 +329,7 @@ function ReportsPage() {
     } catch (err: any) {
       const msg = err?.message || String(err);
       toast({
-        title: "Erro ao registrar repasse",
+        title: "Erro ao registrar pagamento",
         description: msg.includes("Failed to fetch") || msg.includes("NetworkError") || msg.includes("network")
           ? "Oscilação temporária na conexão. Por favor, tente novamente."
           : msg || "Verifique as permissões da tabela platform_cash_flow.",
@@ -429,16 +518,39 @@ function ReportsPage() {
 
   const fetchCashFlow = async () => {
     setIsLoadingCF(true);
-    const { data: cfData, error } = await supabase
-      .from('platform_cash_flow')
-      .select('*')
-      .order('date', { ascending: false })
-      .order('created_at', { ascending: false });
+    try {
+      let allCf: any[] = [];
+      let page = 0;
+      const PAGE_SIZE = 1000;
+      let hasMore = true;
 
-    if (!error && cfData) {
-      setCashFlows(cfData);
+      while (hasMore) {
+        const from = page * PAGE_SIZE;
+        const to = from + PAGE_SIZE - 1;
+        const { data: cfPage, error } = await supabase
+          .from('platform_cash_flow')
+          .select('*')
+          .order('date', { ascending: false })
+          .order('created_at', { ascending: false })
+          .range(from, to);
+
+        if (error) {
+          console.error("[reports] Erro ao buscar fluxo de caixa:", error);
+          break;
+        }
+        if (cfPage && cfPage.length > 0) {
+          allCf = allCf.concat(cfPage);
+          hasMore = cfPage.length === PAGE_SIZE;
+          page++;
+        } else {
+          hasMore = false;
+        }
+      }
+
+      setCashFlows(allCf);
+    } finally {
+      setIsLoadingCF(false);
     }
-    setIsLoadingCF(false);
   };
 
   useEffect(() => {
@@ -1029,12 +1141,12 @@ function ReportsPage() {
     }
   };
 
-  // Controle de Abas Sincronizado com a URL (ex: ?tab=creditos ou ?tab=customer_credits)
+  // Controle de Abas Sincronizado com a URL (ex: ?tab=motoboys ou ?tab=creditos)
   const [activeTab, setActiveTab] = useState(() => {
     if (typeof window !== "undefined") {
       const p = new URLSearchParams(window.location.search);
       const t = p.get("tab");
-      if (t === "creditos" || t === "customer_credits" || t === "cashflow" || t === "geral") return t;
+      if (t === "motoboys" || t === "creditos" || t === "customer_credits" || t === "cashflow" || t === "geral") return t;
     }
     return "geral";
   });
@@ -1043,7 +1155,7 @@ function ReportsPage() {
     const handlePopState = () => {
       const p = new URLSearchParams(window.location.search);
       const t = p.get("tab");
-      if (t && (t === "creditos" || t === "customer_credits" || t === "cashflow" || t === "geral")) {
+      if (t && (t === "motoboys" || t === "creditos" || t === "customer_credits" || t === "cashflow" || t === "geral")) {
         setActiveTab(t);
       }
     };
@@ -1060,31 +1172,58 @@ function ReportsPage() {
     }
   };
 
+  const pendingDriversList = useMemo(
+    () => driverBreakdown.filter((d) => !d.isFullyPaid && d.due > 0.05),
+    [driverBreakdown]
+  );
+  const paidDriversList = useMemo(
+    () => driverBreakdown.filter((d) => d.isFullyPaid || d.due <= 0.05),
+    [driverBreakdown]
+  );
+  const totalDueDrivers = useMemo(
+    () => pendingDriversList.reduce((sum, d) => sum + Number(d.due || 0), 0),
+    [pendingDriversList]
+  );
+  const totalPaidDrivers = useMemo(
+    () => driverBreakdown.reduce((sum, d) => sum + Number(d.paidAmount || 0), 0),
+    [driverBreakdown]
+  );
+  const totalEarnedDrivers = useMemo(
+    () => driverBreakdown.reduce((sum, d) => sum + Number(d.totalEarned || 0), 0),
+    [driverBreakdown]
+  );
+  const visiblePayoutDrivers = useMemo(() => {
+    const base =
+      payoutStatusFilter === "pending"
+        ? pendingDriversList
+        : payoutStatusFilter === "paid"
+          ? paidDriversList
+          : driverBreakdown;
+    const term = cleanStr(driverSearchTerm);
+    if (!term) return base;
+    return base.filter((d) => cleanStr(d.name).includes(term));
+  }, [payoutStatusFilter, pendingDriversList, paidDriversList, driverBreakdown, driverSearchTerm]);
+
   return (
     <AdminLayout>
       <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-black text-foreground">Financeiro / Relatórios</h1>
-          <p className="text-sm text-muted-foreground">Análise de dados e exportação</p>
+          <p className="text-sm text-muted-foreground">Análise de dados, repasses de motoboys e fluxo de caixa</p>
         </div>
 
         <Button
-          onClick={() => {
-            const firstPending = allDriversForPayout.find(d => d.due > 0.05 && !d.isFullyPaid);
-            if (firstPending) {
-              openPayDriverModal({ name: firstPending.name, id: firstPending.id || "", due: firstPending.due, deliveries: firstPending.deliveries, totalEarned: firstPending.totalEarned, paidAmount: firstPending.paidAmount, isFullyPaid: firstPending.isFullyPaid });
-            } else {
-              toast({
-                title: "Todos os entregadores estão quitados!",
-                description: "Não há nenhum entregador com saldo pendente de repasse para o período selecionado.",
-              });
-            }
-          }}
+          onClick={() => handleTabChange("motoboys")}
           className="bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm px-5 py-2.5 rounded-2xl shadow-lg shadow-emerald-600/20 gap-2 shrink-0 border border-emerald-500/30"
         >
           <DollarSign className="h-5 w-5" />
-          Pagar Entregador (Repasse)
+          <span>Pagar Motoboys</span>
+          {pendingDriversList.length > 0 && (
+            <span className="ml-1 inline-flex items-center justify-center rounded-full bg-white/20 px-2 py-0.5 text-xs font-black">
+              {pendingDriversList.length}
+            </span>
+          )}
         </Button>
       </div>
 
@@ -1094,6 +1233,14 @@ function ReportsPage() {
             <TabsTrigger value="geral" className="whitespace-nowrap text-xs sm:text-sm">
               <span className="sm:hidden">Corridas</span>
               <span className="hidden sm:inline">Painel Operacional (Corridas)</span>
+            </TabsTrigger>
+            <TabsTrigger value="motoboys" className="whitespace-nowrap text-xs sm:text-sm gap-1.5">
+              <span>Pagamento Motoboys</span>
+              {pendingDriversList.length > 0 && (
+                <span className="inline-flex items-center justify-center rounded-full bg-amber-500 text-white px-1.5 py-0.2 text-[10px] font-black leading-4">
+                  {pendingDriversList.length}
+                </span>
+              )}
             </TabsTrigger>
             <TabsTrigger value="creditos" className="whitespace-nowrap text-xs sm:text-sm">
               <span className="sm:hidden">Lojas</span>
@@ -1529,7 +1676,7 @@ function ReportsPage() {
                             ) : (
                               <Button
                                 size="sm"
-                                onClick={() => openPayDriverModal({ name: drv.name, id: drv.id || "", due: drv.due, deliveries: drv.deliveries, totalEarned: drv.totalEarned, paidAmount: drv.paidAmount, isFullyPaid: drv.isFullyPaid })}
+                                onClick={() => openPayDriverModal({ name: drv.name, id: drv.id || "", user_id: drv.user_id, due: drv.due, deliveries: drv.deliveries, totalEarned: drv.totalEarned, paidAmount: drv.paidAmount, isFullyPaid: drv.isFullyPaid, payouts: drv.payouts })}
                                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-8 px-3 rounded-xl shadow-sm gap-1"
                               >
                                 <DollarSign className="h-3.5 w-3.5" />
@@ -1584,63 +1731,39 @@ function ReportsPage() {
                     )}
                   </div>
                 </div>
-                {/* Entregadores */}
-                <div>
+                {/* Entregadores — Resumo unificado redirecionando para a aba dedicada */}
+                <div className="flex flex-col justify-between">
                   <div className="px-5 py-3 border-b bg-muted/5 flex items-center justify-between">
-                    <p className="text-sm font-bold">🏍️ Cobrança de Entregadores (Taxa por Entrega & Repasse)</p>
+                    <p className="text-sm font-bold">Resumo de Pagamentos aos Motoboys</p>
                   </div>
-                  <div className="divide-y max-h-[400px] overflow-y-auto">
-                    {driverBreakdown.length === 0 ? (
-                      <div className="p-8 text-center text-muted-foreground text-sm">Sem saldos devidos.</div>
-                    ) : (
-                      driverBreakdown.map((drv, i) => (
-                        <div key={i} className="flex flex-col sm:flex-row sm:items-center justify-between p-4 hover:bg-muted/5 transition-colors gap-2">
-                          <div>
-                            <p className="font-bold text-sm text-foreground leading-tight">{drv.name}</p>
-                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground mt-1">
-                              <span>Corridas: <strong>{drv.deliveries}</strong></span>
-                              <span>•</span>
-                              <span>Ganho: <strong className="text-foreground">{drv.totalEarned.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}</strong></span>
-                              <span>•</span>
-                              <span>Pago: <strong className="text-emerald-600">{drv.paidAmount.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}</strong></span>
-                            </div>
-                          </div>
-                          <div className="flex items-center justify-between sm:justify-end gap-2.5">
-                            <div className="text-left sm:text-right">
-                              <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest leading-none">
-                                {drv.isFullyPaid ? "Saldo Restante" : "A Repassar"}
-                              </p>
-                              <p className={`font-black text-base mt-1 ${drv.isFullyPaid ? "text-emerald-600" : "text-amber-600"}`}>
-                                {drv.due.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
-                              </p>
-                            </div>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() => setHistoryModalDriver({ name: drv.name, id: drv.id, payouts: drv.payouts })}
-                              className="text-xs h-8 px-2 rounded-xl"
-                              title="Ver histórico de baixas pagas"
-                            >
-                              <History className="h-3.5 w-3.5" />
-                            </Button>
-                            {drv.isFullyPaid || drv.due <= 0.05 ? (
-                              <span className="inline-flex items-center gap-1 bg-emerald-500/10 text-emerald-600 font-extrabold text-xs px-2.5 py-1.5 rounded-xl border border-emerald-500/20">
-                                <Check className="h-3.5 w-3.5" /> Quitado
-                              </span>
-                            ) : (
-                              <Button
-                                size="sm"
-                                onClick={() => openPayDriverModal({ name: drv.name, id: drv.id || "", due: drv.due, deliveries: drv.deliveries, totalEarned: drv.totalEarned, paidAmount: drv.paidAmount, isFullyPaid: drv.isFullyPaid })}
-                                className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-8 px-3 rounded-xl shadow-sm gap-1"
-                              >
-                                <DollarSign className="h-3.5 w-3.5" />
-                                Pagar
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                      ))
-                    )}
+                  <div className="p-6 flex flex-col items-center justify-center text-center gap-4 flex-1">
+                    <div className="grid grid-cols-2 gap-3 w-full max-w-sm">
+                      <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-3">
+                        <p className="text-[11px] font-bold uppercase text-amber-700 dark:text-amber-400">Falta Pagar</p>
+                        <p className="text-lg font-black text-amber-600 mt-1">
+                          {totalDueDrivers.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                        </p>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">{pendingDriversList.length} motoboy(s)</p>
+                      </div>
+                      <div className="rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-3">
+                        <p className="text-[11px] font-bold uppercase text-emerald-700 dark:text-emerald-400">Já Pagos</p>
+                        <p className="text-lg font-black text-emerald-600 mt-1">
+                          {totalPaidDrivers.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                        </p>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">{paidDriversList.length} quitado(s)</p>
+                      </div>
+                    </div>
+                    <p className="text-xs text-muted-foreground max-w-sm">
+                      Para marcar pagamentos com segurança e evitar pagamentos em duplicidade, use a aba exclusiva de <strong>Pagamento Motoboys</strong>.
+                    </p>
+                    <Button
+                      type="button"
+                      onClick={() => handleTabChange("motoboys")}
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-2xl px-5 h-10 gap-2 shadow-sm"
+                    >
+                      <DollarSign className="h-4 w-4" />
+                      Abrir Pagamento Motoboys
+                    </Button>
                   </div>
                 </div>
               </div>
@@ -1727,6 +1850,313 @@ function ReportsPage() {
                   </tbody>
                 </table>
               </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* ABA DEDICADA E SIMPLIFICADA: PAGAMENTO DE MOTOBOYS */}
+        <TabsContent value="motoboys" className="space-y-6">
+          {/* 1. Seleção de Período Simples */}
+          <Card className="rounded-3xl border-border/80 shadow-sm">
+            <CardContent className="p-5 space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-black text-foreground flex items-center gap-2">
+                    <DollarSign className="h-5 w-5 text-emerald-600" />
+                    Pagamento de Motoboys
+                  </h2>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Escolha o período, confira quanto cada motoboy produziu (75%) e clique em <strong>Marcar como Pago</strong>. Motoboys já pagos ficam travados para evitar pagamento em duplicidade.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { id: "today", label: "Hoje" },
+                    { id: "yesterday", label: "Ontem" },
+                    { id: "7d", label: "Últimos 7 dias" },
+                    { id: "month", label: "Este Mês" },
+                    { id: "last_month", label: "Mês Passado" },
+                    { id: "custom", label: "Personalizado" },
+                  ].map((opt) => (
+                    <Button
+                      key={opt.id}
+                      type="button"
+                      size="sm"
+                      variant={period === opt.id ? "default" : "outline"}
+                      onClick={() => setPeriod(opt.id)}
+                      className="rounded-xl text-xs font-bold h-8 px-3"
+                    >
+                      {opt.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-end gap-3 pt-2 border-t border-border/60">
+                <div className="space-y-1">
+                  <Label className="text-[11px] font-bold uppercase text-muted-foreground">Data Inicial</Label>
+                  <Input
+                    type="date"
+                    value={dateFrom}
+                    onChange={(e) => {
+                      setPeriod("custom");
+                      setDateFrom(e.target.value);
+                    }}
+                    className="h-9 rounded-xl text-xs font-bold w-40"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-[11px] font-bold uppercase text-muted-foreground">Data Final</Label>
+                  <Input
+                    type="date"
+                    value={dateTo}
+                    onChange={(e) => {
+                      setPeriod("custom");
+                      setDateTo(e.target.value);
+                    }}
+                    className="h-9 rounded-xl text-xs font-bold w-40"
+                  />
+                </div>
+                <div className="ml-auto flex items-center gap-1.5 bg-muted/40 p-1 rounded-xl border border-border/50">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={payoutCalcMode === "period" ? "default" : "ghost"}
+                    onClick={() => setPayoutCalcMode("period")}
+                    className="text-xs h-7 px-3 rounded-lg font-bold"
+                  >
+                    Por Período
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={payoutCalcMode === "all" ? "default" : "ghost"}
+                    onClick={() => setPayoutCalcMode("all")}
+                    className="text-xs h-7 px-3 rounded-lg font-bold"
+                  >
+                    Acumulado Geral
+                  </Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* 2. Resumo em 3 Cards Grandes */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <Card className="rounded-3xl border-amber-500/30 bg-amber-500/5 shadow-sm">
+              <CardContent className="p-5">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                  Falta Pagar
+                </p>
+                <p className="text-2xl font-black text-amber-600 mt-1">
+                  {totalDueDrivers.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                </p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  <strong>{pendingDriversList.length}</strong> motoboy(s) pendente(s)
+                </p>
+              </CardContent>
+            </Card>
+
+            <Card className="rounded-3xl border-emerald-500/30 bg-emerald-500/5 shadow-sm">
+              <CardContent className="p-5">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                  Já Pago no Período
+                </p>
+                <p className="text-2xl font-black text-emerald-600 mt-1">
+                  {totalPaidDrivers.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                </p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  <strong>{paidDriversList.length}</strong> motoboy(s) quitado(s)
+                </p>
+              </CardContent>
+            </Card>
+
+            <Card className="rounded-3xl border-border/80 shadow-sm">
+              <CardContent className="p-5">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-muted-foreground">
+                  Total Produzido (75%)
+                </p>
+                <p className="text-2xl font-black text-foreground mt-1">
+                  {totalEarnedDrivers.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                </p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  <strong>{driverBreakdown.length}</strong> motoboy(s) com movimento
+                </p>
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* 3. Lista Limpa com Filtro Falta Pagar / Já Pagos / Todos */}
+          <Card className="rounded-3xl border-border/80 shadow-sm overflow-hidden">
+            <CardHeader className="bg-muted/20 border-b pb-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={payoutStatusFilter === "pending" ? "default" : "outline"}
+                    onClick={() => setPayoutStatusFilter("pending")}
+                    className={`rounded-xl font-bold text-xs h-9 px-3.5 gap-1.5 ${payoutStatusFilter === "pending" ? "bg-amber-600 hover:bg-amber-700 text-white" : ""}`}
+                  >
+                    <ClockIcon className="h-3.5 w-3.5" />
+                    Falta Pagar ({pendingDriversList.length})
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={payoutStatusFilter === "paid" ? "default" : "outline"}
+                    onClick={() => setPayoutStatusFilter("paid")}
+                    className={`rounded-xl font-bold text-xs h-9 px-3.5 gap-1.5 ${payoutStatusFilter === "paid" ? "bg-emerald-600 hover:bg-emerald-700 text-white" : ""}`}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Já Pagos ({paidDriversList.length})
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={payoutStatusFilter === "all" ? "default" : "outline"}
+                    onClick={() => setPayoutStatusFilter("all")}
+                    className="rounded-xl font-bold text-xs h-9 px-3.5"
+                  >
+                    Todos ({driverBreakdown.length})
+                  </Button>
+                </div>
+
+                <div className="relative w-full md:w-72">
+                  <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground pointer-events-none" />
+                  <Input
+                    placeholder="Buscar motoboy pelo nome..."
+                    value={driverSearchTerm}
+                    onChange={(e) => setDriverSearchTerm(e.target.value)}
+                    className="pl-9 h-9 rounded-xl text-xs font-semibold"
+                  />
+                </div>
+              </div>
+            </CardHeader>
+
+            <CardContent className="p-0">
+              {visiblePayoutDrivers.length === 0 ? (
+                <div className="p-10 text-center space-y-2">
+                  <CheckCircle2 className="h-10 w-10 text-emerald-500 mx-auto opacity-80" />
+                  <p className="font-bold text-foreground">
+                    {payoutStatusFilter === "pending"
+                      ? "Nenhum motoboy pendente de pagamento neste período!"
+                      : "Nenhum motoboy encontrado para este filtro."}
+                  </p>
+                  {payoutStatusFilter === "pending" && paidDriversList.length > 0 && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setPayoutStatusFilter("paid")}
+                      className="rounded-xl mt-2 text-xs font-bold"
+                    >
+                      Ver {paidDriversList.length} motoboy(s) já pago(s)
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div className="divide-y">
+                  {visiblePayoutDrivers.map((drv) => {
+                    const isPaid = drv.isFullyPaid || drv.due <= 0.05;
+                    const lastPayout = Array.isArray(drv.payouts) && drv.payouts.length > 0 ? drv.payouts[0] : null;
+                    const lastPayoutDate = lastPayout?.date
+                      ? lastPayout.date.split("-").reverse().join("/")
+                      : null;
+
+                    return (
+                      <div
+                        key={drv.id || drv.name}
+                        className={`p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 transition-colors ${
+                          isPaid ? "bg-emerald-500/[0.03]" : "hover:bg-muted/10"
+                        }`}
+                      >
+                        <div className="space-y-1.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="font-black text-base text-foreground">{drv.name}</p>
+                            <span className="text-xs font-bold bg-muted px-2 py-0.5 rounded-lg text-muted-foreground">
+                              {drv.deliveries} entrega(s)
+                            </span>
+                            {isPaid ? (
+                              <span className="inline-flex items-center gap-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-extrabold text-xs px-2.5 py-0.5 rounded-full border border-emerald-500/30">
+                                <CheckCircle2 className="h-3.5 w-3.5" /> PAGO / QUITADO
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 bg-amber-500/15 text-amber-700 dark:text-amber-400 font-extrabold text-xs px-2.5 py-0.5 rounded-full border border-amber-500/30">
+                                <ClockIcon className="h-3.5 w-3.5" /> PENDENTE
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                            <span>
+                              Produziu (75%): <strong className="text-foreground">{drv.totalEarned.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}</strong>
+                            </span>
+                            <span>
+                              Já Pago: <strong className="text-emerald-600">{drv.paidAmount.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}</strong>
+                            </span>
+                            <span>
+                              Falta Pagar: <strong className={isPaid ? "text-emerald-600" : "text-amber-600"}>{drv.due.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}</strong>
+                            </span>
+                          </div>
+
+                          {lastPayout && (
+                            <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold flex items-center gap-1.5">
+                              <Check className="h-3.5 w-3.5 shrink-0" />
+                              Último pagamento registrado: {Number(lastPayout.amount || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                              {lastPayoutDate ? ` em ${lastPayoutDate}` : ""}
+                              {lastPayout.origin ? ` (${lastPayout.origin})` : ""}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setHistoryModalDriver({ name: drv.name, id: drv.id, payouts: drv.payouts })}
+                            className="rounded-xl h-10 px-3 text-xs font-bold gap-1.5"
+                          >
+                            <History className="h-4 w-4 text-muted-foreground" />
+                            Extrato ({drv.payouts.length})
+                          </Button>
+
+                          {isPaid ? (
+                            <div className="inline-flex items-center gap-1.5 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-black text-xs px-4 h-10 rounded-xl border border-emerald-500/25 select-none">
+                              <CheckCircle2 className="h-4 w-4" />
+                              Já Pago neste Período
+                            </div>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() =>
+                                openPayDriverModal({
+                                  name: drv.name,
+                                  id: drv.id || "",
+                                  user_id: drv.user_id,
+                                  due: drv.due,
+                                  deliveries: drv.deliveries,
+                                  totalEarned: drv.totalEarned,
+                                  paidAmount: drv.paidAmount,
+                                  isFullyPaid: drv.isFullyPaid,
+                                  payouts: drv.payouts,
+                                })
+                              }
+                              className="bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs h-10 px-4 rounded-xl shadow-md shadow-emerald-600/20 gap-1.5"
+                            >
+                              <DollarSign className="h-4 w-4" />
+                              Marcar como Pago ({drv.due.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })})
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </CardContent>
           </Card>
         </TabsContent>
@@ -2328,94 +2758,61 @@ function ReportsPage() {
           </DialogContent>
         </Dialog>
 
-        {/* Modal de Repasse ao Entregador */}
+        {/* Modal Simplificado de Pagamento ao Motoboy (Travado no Motoboy Selecionado) */}
         <Dialog open={!!payDriverDialogData} onOpenChange={(open) => !open && setPayDriverDialogData(null)}>
-          <DialogContent className="w-[94vw] sm:max-w-[540px] rounded-3xl p-6 bg-background border border-border shadow-2xl overflow-hidden">
+          <DialogContent className="w-[94vw] sm:max-w-[500px] rounded-3xl p-6 bg-background border border-border shadow-2xl overflow-hidden">
             <DialogHeader className="space-y-1 text-left">
               <DialogTitle className="flex items-center gap-2 text-xl font-extrabold text-foreground">
                 <div className="p-2 rounded-2xl bg-emerald-500/10 text-emerald-600">
                   <DollarSign className="h-6 w-6" />
                 </div>
-                Dar Baixa de Repasse ao Entregador
+                Confirmar Pagamento do Motoboy
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground">
-                Este pagamento será registrado e deduzido como <strong className="text-rose-500 font-bold">Saída (Repasse Motoboy)</strong> no Fluxo de Caixa da Plataforma.
+                Confira o valor e confirme. O sistema lançará automaticamente como <strong className="text-rose-500 font-bold">Saída (Repasse Motoboy)</strong> no Fluxo de Caixa e bloqueará pagamentos duplicados.
               </DialogDescription>
             </DialogHeader>
 
             {payDriverDialogData && (
               <form onSubmit={handleConfirmPayDriver} className="space-y-4 pt-3 w-full overflow-hidden">
-                <div className="space-y-1.5 w-full">
-                  <Label className="text-xs font-bold text-muted-foreground uppercase tracking-wider">Buscar ou Selecionar Entregador</Label>
-                  <div className="relative w-full mb-2">
-                    <Search className="absolute left-3.5 top-3.5 h-4 w-4 text-muted-foreground pointer-events-none" />
-                    <Input
-                      placeholder="🔍 Digite o nome do entregador..."
-                      value={driverSearchTerm}
-                      onChange={(e) => setDriverSearchTerm(e.target.value)}
-                      className="pl-10 h-11 rounded-2xl border border-input bg-card font-semibold w-full text-xs sm:text-sm"
-                    />
-                  </div>
-                  <Select
-                    value={payDriverDialogData.name}
-                    onValueChange={(selectedName) => {
-                      const found = allDriversForPayout.find(d => d.name === selectedName);
-                      if (found) {
-                        setPayDriverDialogData(found);
-                        setPayAmount(found.due > 0 ? found.due.toFixed(2) : "0.00");
-                      }
-                    }}
-                  >
-                    <SelectTrigger className="font-bold rounded-2xl h-12 w-full border-border bg-card">
-                      <SelectValue placeholder="Selecione um entregador" className="truncate" />
-                    </SelectTrigger>
-                    <SelectContent className="max-w-[90vw] sm:max-w-[480px] max-h-[220px]">
-                      {allDriversForPayout
-                        .filter(drv => drv.name.toLowerCase().includes((driverSearchTerm || "").toLowerCase()))
-                        .map((drv) => (
-                          <SelectItem key={drv.id || drv.name} value={drv.name} className="font-medium text-xs sm:text-sm">
-                            <span className="truncate">
-                              {drv.name} ({drv.deliveries} entregas — {drv.isFullyPaid || drv.due <= 0.05 ? "✅ Quitado" : `${drv.due.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })} a pagar`})
-                            </span>
-                          </SelectItem>
-                        ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
                 {(payDriverDialogData.isFullyPaid || payDriverDialogData.due <= 0.05) && (
                   <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/30 rounded-2xl flex items-center gap-2.5 text-emerald-600 text-xs font-bold">
                     <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
-                    <span>Este entregador já foi totalmente quitado neste período. Não há repasses pendentes a serem realizados.</span>
+                    <span>Este motoboy já está totalmente pago neste período. Não é possível pagar novamente.</span>
                   </div>
                 )}
 
-                <div className="p-4 rounded-2xl bg-emerald-500/5 border border-emerald-500/20 space-y-2 w-full overflow-hidden">
-                  <div className="flex items-center justify-between">
-                    <p className="text-[11px] text-emerald-600 uppercase font-extrabold tracking-wider">Entregador Beneficiário</p>
-                    <span className="text-xs bg-emerald-500/10 text-emerald-600 font-bold px-2 py-0.5 rounded-md">
-                      {payDriverDialogData.deliveries} entregas
+                <div className="p-4 rounded-2xl bg-emerald-500/5 border border-emerald-500/20 space-y-2.5 w-full overflow-hidden">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-400 uppercase font-extrabold tracking-wider">Motoboy</p>
+                    <span className="text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-bold px-2.5 py-0.5 rounded-full">
+                      {payDriverDialogData.deliveries} entrega(s)
                     </span>
                   </div>
-                  <p className="text-lg font-black text-foreground truncate">{payDriverDialogData.name}</p>
-                  
-                  <div className="grid grid-cols-3 gap-2 pt-1 border-t border-emerald-500/10 text-xs">
+                  <p className="text-xl font-black text-foreground truncate">{payDriverDialogData.name}</p>
+                  {dateFrom && dateTo && (
+                    <p className="text-xs text-muted-foreground font-semibold">
+                      Período de referência: <strong className="text-foreground">{dateFrom.split("-").reverse().join("/")}</strong> até <strong className="text-foreground">{dateTo.split("-").reverse().join("/")}</strong>
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-emerald-500/15 text-xs">
                     <div>
-                      <p className="text-[10px] text-muted-foreground uppercase font-bold">Produzido (75%)</p>
-                      <p className="font-bold text-foreground">
+                      <p className="text-[10px] text-muted-foreground uppercase font-bold">Produziu (75%)</p>
+                      <p className="font-bold text-foreground mt-0.5">
                         {(payDriverDialogData.totalEarned ?? (payDriverDialogData.due + (payDriverDialogData.paidAmount ?? 0))).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
                       </p>
                     </div>
                     <div>
-                      <p className="text-[10px] text-muted-foreground uppercase font-bold">Já Baixado</p>
-                      <p className="font-bold text-emerald-600">
+                      <p className="text-[10px] text-muted-foreground uppercase font-bold">Já Pago</p>
+                      <p className="font-bold text-emerald-600 mt-0.5">
                         {(payDriverDialogData.paidAmount ?? 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
                       </p>
                     </div>
                     <div>
-                      <p className="text-[10px] text-muted-foreground uppercase font-bold">Saldo Devido</p>
-                      <p className={`font-black ${payDriverDialogData.isFullyPaid || payDriverDialogData.due <= 0.05 ? "text-emerald-600" : "text-amber-600"}`}>
-                        {payDriverDialogData.isFullyPaid || payDriverDialogData.due <= 0.05 ? "R$ 0,00 (Quitado)" : payDriverDialogData.due.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                      <p className="text-[10px] text-muted-foreground uppercase font-bold">Falta Pagar</p>
+                      <p className={`font-black mt-0.5 ${payDriverDialogData.isFullyPaid || payDriverDialogData.due <= 0.05 ? "text-emerald-600" : "text-amber-600"}`}>
+                        {payDriverDialogData.isFullyPaid || payDriverDialogData.due <= 0.05 ? "R$ 0,00 (Pago)" : payDriverDialogData.due.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
                       </p>
                     </div>
                   </div>
