@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import {
@@ -301,7 +301,10 @@ export function StoreCreditsPanel({ onCreditPurchased }: StoreCreditsPanelProps 
     [rows],
   );
 
+  const submittingRef = useRef(false);
+
   const openDialog = (company: any, m: "purchase" | "debit") => {
+    if (!company?.id) return;
     setDialogCompany(company);
     setMode(m);
     setForm({ amount: "", payment_method: "Pix", description: "" });
@@ -309,15 +312,25 @@ export function StoreCreditsPanel({ onCreditPurchased }: StoreCreditsPanelProps 
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || addCredits.isPending) return;
+
+    const targetCompany = dialogCompany;
+    if (!targetCompany?.id) {
+      toast.error("Nenhuma loja selecionada. Feche e tente novamente.");
+      return;
+    }
+
     const value = Number(form.amount);
     if (!value || value <= 0) {
       toast.error("Informe um valor válido");
       return;
     }
+
+    submittingRef.current = true;
     try {
       await addCredits.mutateAsync({
-        company_id: dialogCompany.id,
-        company_name: dialogCompany.name,
+        company_id: targetCompany.id,
+        company_name: targetCompany.name,
         amount: mode === "purchase" ? value : -value,
         payment_method: mode === "purchase" ? form.payment_method : null,
         description: form.description || (mode === "purchase" ? "Compra de créditos" : "Ajuste manual"),
@@ -326,16 +339,18 @@ export function StoreCreditsPanel({ onCreditPurchased }: StoreCreditsPanelProps 
 
       if (mode === "purchase") {
         toast.success(
-          `${brl(value)} em créditos adicionados e lançados nas ENTRADAS do Fluxo de Caixa para ${dialogCompany.name}!`,
+          `${brl(value)} em créditos adicionados e lançados nas ENTRADAS do Fluxo de Caixa para ${targetCompany.name}!`,
         );
       } else {
-        toast.success(`${brl(value)} debitados de ${dialogCompany.name}`);
+        toast.success(`${brl(value)} debitados de ${targetCompany.name}`);
       }
 
       if (onCreditPurchased) onCreditPurchased();
       setDialogCompany(null);
     } catch (err) {
       toast.error((err as Error).message);
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -843,7 +858,7 @@ export function StoreCreditsPanel({ onCreditPurchased }: StoreCreditsPanelProps 
       </Card>
 
       {/* Dialog */}
-      <Dialog open={!!dialogCompany} onOpenChange={(o) => !o && setDialogCompany(null)}>
+      <Dialog open={!!dialogCompany} onOpenChange={(o) => !o && !addCredits.isPending && setDialogCompany(null)}>
         <DialogContent className="sm:max-w-md rounded-3xl">
           <DialogHeader>
             <DialogTitle className="text-xl font-black">
